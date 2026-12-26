@@ -1,10 +1,17 @@
 <!DOCTYPE html>
-<!-- scratch-video web prototype 20261227-12 -->
+<!-- scratch-video web prototype 20261227-13 -->
 <html lang="ja">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Scratch作品を動画に</title>
+<meta name="description" content="Scratch作品（.sb3ファイルまたは作品URL）をブラウザで再生しながら録画し、mp4動画としてダウンロードするツール。処理はすべてブラウザの中で行われます。">
+<meta property="og:title" content="Scratch作品を動画に">
+<meta property="og:description" content="Scratch作品をブラウザで録画してmp4動画にします。ターボモード対応、録画中はタブを切り替えても構いません。">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://e6a998.github.io/scratch-video/">
+<meta property="og:image" content="https://e6a998.github.io/banner.jpg">
+<meta name="twitter:card" content="summary_large_image">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -318,6 +325,10 @@ async function startRecording(scaffolding) {
   applyStageSize();
 
   const canvas = document.querySelector('#stage canvas.sc-canvas');
+  // The stage display is capped by page width; set the renderer backing
+  // store to the requested capture resolution explicitly.
+  const scale0 = Number($('scale').value);
+  scaffolding.renderer.resize(480 * scale0, 360 * scale0);
   const captureCanvas = document.createElement('canvas');
   captureCanvas.width = canvas.width;
   captureCanvas.height = canvas.height;
@@ -390,9 +401,19 @@ async function startRecording(scaffolding) {
     recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
   }
 
+  let lastFrameCount = 0;
+  let lastFrameProgressAt = performance.now();
   const elapsedTimer = setInterval(() => {
     const sec = (performance.now() - startedAt) / 1000;
     $('elapsed').textContent = sec.toFixed(1) + '秒 / ' + frames + 'フレーム';
+    if (frames !== lastFrameCount) {
+      lastFrameCount = frames;
+      lastFrameProgressAt = performance.now();
+    } else if (state.recording && sec > 10 &&
+        performance.now() - lastFrameProgressAt > 10000) {
+      setWarn('映像が止まったため録画を終了しました。');
+      finish();
+    }
   }, 250);
 
   let finishing = false;
@@ -509,10 +530,13 @@ async function setupWebCodecsEncoder({ width, height, videoBitrate, audioTrack, 
   }
   const videoConfigs = [
     'avc1.640028', 'avc1.64001f', 'avc1.42001f', 'avc1.42E01E',
-  ].map((codec) => ({
-    codec, width, height, bitrate: videoBitrate, framerate: 30,
-    avc: { format: 'avc' },
-  }));
+  ].flatMap((codec) => ['prefer-software', 'no-preference'].map(
+    (hardwareAcceleration) => ({
+      codec, width, height, bitrate: videoBitrate, framerate: 30,
+      hardwareAcceleration,
+      avc: { format: 'avc' },
+    })
+  ));
   let videoConfig = null;
   for (const config of videoConfigs) {
     const support = await VideoEncoder.isConfigSupported(config);
@@ -543,8 +567,12 @@ async function setupWebCodecsEncoder({ width, height, videoBitrate, audioTrack, 
   });
 
   let encodeError = null;
+  let lastVideoOutputAt = performance.now();
   const videoEncoder = new VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    output: (chunk, meta) => {
+      lastVideoOutputAt = performance.now();
+      muxer.addVideoChunk(chunk, meta);
+    },
     error: (e) => { encodeError = e; },
   });
   videoEncoder.configure(videoConfig);
@@ -560,10 +588,23 @@ async function setupWebCodecsEncoder({ width, height, videoBitrate, audioTrack, 
 
   return {
     encodeFrame(captureCanvas, frameCount) {
-      if (encodeError || videoEncoder.encodeQueueSize > 10) return;
+      if (encodeError) return;
+      if (videoEncoder.encodeQueueSize > 10) {
+        // Encoder stalled (seen with hardware encoders in hidden tabs):
+        // reset and reconfigure, then resume from a keyframe.
+        if (performance.now() - lastVideoOutputAt > 2000) {
+          try {
+            videoEncoder.reset();
+            videoEncoder.configure(videoConfig);
+            lastVideoOutputAt = performance.now();
+          } catch (e) { encodeError = e; return; }
+        } else {
+          return;
+        }
+      }
       const timestamp = Math.round((performance.now() - getStartedAt()) * 1000);
       const frame = new VideoFrame(captureCanvas, { timestamp, duration: 33333 });
-      videoEncoder.encode(frame, { keyFrame: frameCount % 60 === 1 });
+      videoEncoder.encode(frame, { keyFrame: frameCount % 60 === 1 || videoEncoder.encodeQueueSize === 0 });
       frame.close();
     },
     startAudio() {
