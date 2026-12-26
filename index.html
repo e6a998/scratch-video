@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- scratch-video web prototype 20261227-16 -->
+<!-- scratch-video web prototype 20261227-17 -->
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -338,6 +338,10 @@ async function startRecording(scaffolding) {
 
   const audioDestination = audioContext.createMediaStreamDestination();
   scaffolding.audioEngine.inputNode.connect(audioDestination);
+  const analyser = audioContext.createAnalyser();
+  analyser.fftSize = 2048;
+  scaffolding.audioEngine.inputNode.connect(analyser);
+  const analyserBuf = new Float32Array(analyser.fftSize);
   // Silent recording is handled by the monitor gain (0 when unchecked);
   // the recording tap is unaffected either way.
   applyMonitor();
@@ -405,16 +409,29 @@ async function startRecording(scaffolding) {
     recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
   }
 
+  state.lastSoundAt = performance.now();
   let lastFrameCount = 0;
   let lastFrameProgressAt = performance.now();
   const elapsedTimer = setInterval(() => {
     const sec = (performance.now() - startedAt) / 1000;
     $('elapsed').textContent = sec.toFixed(1) + '秒 / ' + frames + 'フレーム' +
       '（tick ' + (state.diagTicks || 0) +
+      '、スレッド ' + scaffolding.vm.runtime.threads.length +
       (state.diagError ? '、エラー: ' + state.diagError : '') + '）';
     if (frames !== lastFrameCount) {
       lastFrameCount = frames;
       lastFrameProgressAt = performance.now();
+    }
+    // End detection fallback: some threads can wait forever on throttled
+    // timers in hidden tabs, so also finish after sustained silence.
+    analyser.getFloatTimeDomainData(analyserBuf);
+    let rms = 0;
+    for (const v of analyserBuf) rms += v * v;
+    rms = Math.sqrt(rms / analyserBuf.length);
+    if (rms > 0.001) state.lastSoundAt = performance.now();
+    if (state.recording && sec > 20 && state.lastSoundAt &&
+        performance.now() - state.lastSoundAt > 8000) {
+      finish();
     } else if (state.recording && sec > 10 &&
         performance.now() - lastFrameProgressAt > 10000) {
       setWarn('映像が止まったため録画を終了しました。');
@@ -454,6 +471,7 @@ async function startRecording(scaffolding) {
       ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
     }
     scaffolding.audioEngine.inputNode.disconnect(audioDestination);
+    try { scaffolding.audioEngine.inputNode.disconnect(analyser); } catch (e) {}
     state.recording = false;
     state.stopRecording = null;
     $('record').disabled = false;
