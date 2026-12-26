@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<!-- scratch-video web prototype 20261227-9 -->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scratch作品を動画に</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px 48px;
+    background: #0b1417; color: #dcebee;
+    font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+    line-height: 1.5;
+  }
+  main { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p { margin: 0 0 16px; line-height: 1.45; }
+  .muted { color: #8fb3ba; font-size: 13px; }
+  .panel {
+    background: #0e1d21; border: 1px solid #173a41; border-radius: 10px;
+    padding: 14px 16px; margin-bottom: 16px;
+  }
+  #drop {
+    border: 2px dashed #1f6f7a; border-radius: 8px;
+    padding: 22px 16px; text-align: center; cursor: pointer;
+    margin-bottom: 12px;
+  }
+  #drop.over { border-color: #2dd4bf; background: #123038; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+  .row .spacer { flex: 1; }
+  #url { flex: 1; min-width: 220px; }
+  label { font-size: 14px; display: inline-flex; align-items: center; gap: 6px; }
+  select, button, input[type="text"] {
+    font: inherit; font-size: 14px; border-radius: 6px;
+    border: 1px solid #1f6f7a; background: #123038; color: #dcebee;
+    padding: 6px 12px;
+  }
+  button { cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #0f766e; border-color: #14b8a6; }
+  #stage-wrap { margin-bottom: 12px; }
+  #stage { margin: 0 auto; background: #000; }
+  #stage canvas { display: block; width: 100%; height: 100%; }
+  #transport { margin-bottom: 16px; }
+  #elapsed { font-size: 14px; color: #8fb3ba; min-width: 9em; }
+  #volume { width: 120px; }
+  #status { font-size: 14px; min-height: 1.5em; margin-bottom: 4px; }
+  #warn { color: #fbbf24; font-size: 14px; min-height: 1.5em; }
+  a#download { color: #2dd4bf; font-size: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Scratch作品を動画に</h1>
+  <p class="muted">.sb3ファイルを読み込み、再生しながら録画して動画ファイルにします。処理はこのブラウザの中だけで行われます。</p>
+
+  <div class="panel">
+    <div id="drop">.sb3ファイルをここにドロップ、またはクリックして選択</div>
+    <input type="file" id="file" accept=".sb,.sb2,.sb3" hidden>
+    <div class="row">
+      <input type="text" id="url" placeholder="Scratch作品のURL">
+      <button id="load-url">URLから読み込み</button>
+    </div>
+  </div>
+
+  <div class="panel row">
+    <label>解像度
+      <select id="scale">
+        <option value="1">480×360</option>
+        <option value="2" selected>960×720</option>
+        <option value="3">1440×1080</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="turbo"> ターボモード</label>
+    <span class="spacer"></span>
+    <button id="pip" hidden>小窓で開く</button>
+  </div>
+
+  <div id="stage-wrap"><div id="stage"></div></div>
+
+  <div class="panel row" id="transport">
+    <button id="record" class="primary" disabled>録画開始</button>
+    <button id="stop" disabled>停止</button>
+    <span id="elapsed"></span>
+    <span class="spacer"></span>
+    <label><input type="checkbox" id="monitor"> 再生音</label>
+    <input type="range" id="volume" min="0" max="100" value="80" aria-label="音量">
+  </div>
+
+  <p id="status"></p>
+  <p id="warn"></p>
+  <p><a id="download" hidden download>ダウンロード</a></p>
+
+  <p class="muted">録画中はタブを切り替えても構いません（Chromeで確認済み。5分を超える録画や最小化は未検証）。変数・リストのモニターと「聞いて待つ」の入力欄は映りません。読み上げ拡張の音声は録れません。ターボモード前提の作品はチェックを入れてください。</p>
+  <p class="muted">非公式ツールです。ScratchはMITメディアラボの商標です。他人の作品を動画化する場合はクレジットへの配慮をお願いします。実行には<a href="https://github.com/TurboWarp/scaffolding">TurboWarp scaffolding</a>（MPL-2.0、無改変）を使っています。</p>
+</main>
+
+<script>
+'use strict';
+const SCAFFOLDING_URL = './scaffolding-with-music.js';
+const $ = (id) => document.getElementById(id);
+const state = { scaffolding: null, loadedName: null, recording: false, lastBlob: null };
+
+function setStatus(text) { $('status').textContent = text; }
+function setWarn(text) { $('warn').textContent = text; }
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error('スクリプトの読み込みに失敗しました'));
+    document.head.appendChild(s);
+  });
+}
+
+function applyStageSize() {
+  const scale = Number($('scale').value);
+  const stage = $('stage');
+  stage.style.width = (480 * scale) + 'px';
+  stage.style.height = (360 * scale) + 'px';
+  stage.style.maxWidth = '100%';
+  stage.style.aspectRatio = '4 / 3';
+  if (state.scaffolding) state.scaffolding.relayout();
+}
+
+async function ensureScaffolding() {
+  if (state.scaffolding) return state.scaffolding;
+  setStatus('実行環境を読み込んでいます…');
+  await loadScript(SCAFFOLDING_URL);
+  const scaffolding = new Scaffolding.Scaffolding();
+  scaffolding.width = 480;
+  scaffolding.height = 360;
+  scaffolding.resizeMode = 'preserve-ratio';
+  scaffolding.editableLists = false;
+  scaffolding.usePackagedRuntime = true;
+  scaffolding.setup();
+  // Insert a monitor gain between the master gain and the speakers so the
+  // playback volume can be adjusted without affecting the recording tap,
+  // which connects to the master gain directly.
+  const audioContext = scaffolding.audioEngine.audioContext;
+  const monitorGain = audioContext.createGain();
+  scaffolding.audioEngine.inputNode.disconnect(audioContext.destination);
+  scaffolding.audioEngine.inputNode.connect(monitorGain);
+  monitorGain.connect(audioContext.destination);
+  state.monitorGain = monitorGain;
+  applyMonitor();
+  applyStageSize();
+  scaffolding.appendTo($('stage'));
+  state.scaffolding = scaffolding;
+  return scaffolding;
+}
+
+async function loadFile(file) {
+  if (!file || state.recording) return;
+  $('download').hidden = true;
+  try {
+    const scaffolding = await ensureScaffolding();
+    setStatus('読み込んでいます…');
+    const buffer = await file.arrayBuffer();
+    await scaffolding.loadProject(buffer);
+    state.loadedName = file.name.replace(/\.[^.]+$/, '');
+    $('record').disabled = false;
+    setStatus('読み込みました: ' + file.name);
+    setWarn('');
+  } catch (e) {
+    setStatus('読み込みに失敗しました: ' + e.message);
+  }
+}
+
+let webStoreAdded = false;
+async function loadFromUrl() {
+  if (state.recording) return;
+  const raw = $('url').value.trim();
+  const match = raw.match(/^\d+$/) || raw.match(/scratch\.mit\.edu\/projects\/(\d+)/);
+  if (!match) { setStatus('URLから作品IDを読み取れませんでした'); return; }
+  const projectId = match[1] || match[0];
+  $('load-url').disabled = true;
+  $('download').hidden = true;
+  try {
+    const scaffolding = await ensureScaffolding();
+    setStatus('作品情報を取得しています…');
+    const metaRes = await fetch('https://trampoline.turbowarp.org/api/projects/' + projectId);
+    if (!metaRes.ok) throw new Error('作品情報の取得に失敗しました（HTTP ' + metaRes.status + '）');
+    const meta = await metaRes.json();
+    if (!meta.project_token) {
+      throw new Error('作品トークンを取得できませんでした（非共有作品の可能性があります）');
+    }
+    if (!webStoreAdded) {
+      const AssetType = scaffolding.storage.AssetType;
+      scaffolding.storage.addWebStore(
+        [AssetType.ImageVector, AssetType.ImageBitmap, AssetType.Sound],
+        (asset) => 'https://assets.scratch.mit.edu/internalapi/asset/' +
+          asset.assetId + '.' + asset.dataFormat + '/get/'
+      );
+      webStoreAdded = true;
+    }
+    setStatus('作品データを取得しています…');
+    const dataRes = await fetch(
+      'https://projects.scratch.mit.edu/' + projectId + '?token=' + encodeURIComponent(meta.project_token)
+    );
+    if (!dataRes.ok) throw new Error('作品データの取得に失敗しました（HTTP ' + dataRes.status + '）');
+    const projectJson = await dataRes.text();
+    setStatus('読み込んでいます…');
+    await scaffolding.loadProject(projectJson);
+    state.loadedName = meta.title || projectId;
+    $('record').disabled = false;
+    setStatus('読み込みました: ' + (meta.title || projectId));
+    setWarn('');
+  } catch (e) {
+    setStatus('読み込みに失敗しました: ' + e.message);
+  } finally {
+    $('load-url').disabled = false;
+  }
+}
+$('load-url').addEventListener('click', loadFromUrl);
+$('url').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadFromUrl(); });
+
+function applyMonitor() {
+  if (!state.monitorGain) return;
+  const value = $('monitor').checked ? Number($('volume').value) / 100 : 0;
+  const t = state.monitorGain.context.currentTime;
+  state.monitorGain.gain.setTargetAtTime(value, t, 0.03);
+}
+$('monitor').addEventListener('change', applyMonitor);
+$('volume').addEventListener('input', applyMonitor);
+
+const drop = $('drop');
+drop.addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', (e) => loadFile(e.target.files[0]));
+drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', (e) => {
+  e.preventDefault();
+  drop.classList.remove('over');
+  loadFile(e.dataTransfer.files[0]);
+});
+$('scale').addEventListener('change', applyStageSize);
+applyStageSize();
+
+// Document Picture-in-Picture: run the whole tool inside the PiP window so
+// it stays visible (and unthrottled) while the user switches tabs in the
+// main window. Logic must run in the PiP document, not the opener.
+if ('documentPictureInPicture' in window && !location.search.includes('pip=1')) {
+  const pipButton = $('pip');
+  pipButton.hidden = false;
+  pipButton.addEventListener('click', async () => {
+    try {
+      const pipWindow = await documentPictureInPicture.requestWindow({
+        width: 560, height: 720,
+      });
+      const doc = pipWindow.document;
+      doc.body.style.margin = '0';
+      const frame = doc.createElement('iframe');
+      const pipUrl = new URL(location.href);
+      pipUrl.searchParams.set('pip', '1');
+      pipUrl.hash = '';
+      frame.src = pipUrl.toString();
+      setStatus('小窓で開いています。操作は小窓側で行ってください。');
+      pipWindow.addEventListener('pagehide', () => setStatus(''));
+      frame.style.cssText = 'border:0;width:100%;height:100vh;display:block';
+      doc.body.appendChild(frame);
+    } catch (e) {
+      setWarn('小窓を開けませんでした: ' + e.message);
+    }
+  });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (state.recording && document.hidden) {
+    setWarn('タブが背面になりました。5分を超える場合や最小化した場合は録画が乱れる可能性があります。');
+  }
+});
+
+$('stop').addEventListener('click', () => {
+  if (state.activeRecorder && state.activeRecorder.state !== 'inactive') {
+    state.activeRecorder.stop();
+  }
+});
+
+$('record').addEventListener('click', async () => {
+  const scaffolding = state.scaffolding;
+  if (!scaffolding || state.recording) return;
+  if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) {
+    setStatus('このブラウザは録画に対応していません。Chrome系ブラウザをお試しください。');
+    return;
+  }
+  try {
+    await startRecording(scaffolding);
+  } catch (e) {
+    if (state.stepWorker) { state.stepWorker.terminate(); state.stepWorker = null; }
+    if (state.scaffolding) state.scaffolding.vm.runtime.frameLoop.start();
+    state.recording = false;
+    state.activeRecorder = null;
+    $('record').disabled = false;
+    $('stop').disabled = true;
+    for (const id of ['scale', 'turbo', 'url', 'load-url']) {
+      $(id).disabled = false;
+    }
+    setStatus('録画を開始できませんでした: ' + e.message);
+  }
+});
+
+async function startRecording(scaffolding) {
+  const audioContext = scaffolding.audioEngine.audioContext;
+  await audioContext.resume();
+  if (audioContext.state !== 'running') {
+    setWarn('音声が有効化できませんでした。無音で録画される可能性があります。');
+  }
+  scaffolding.vm.setTurboMode($('turbo').checked);
+  applyStageSize();
+
+  const canvas = document.querySelector('#stage canvas.sc-canvas');
+  const captureCanvas = document.createElement('canvas');
+  captureCanvas.width = canvas.width;
+  captureCanvas.height = canvas.height;
+  const captureCtx = captureCanvas.getContext('2d');
+  const videoStream = captureCanvas.captureStream(0);
+  const videoTrack = videoStream.getVideoTracks()[0];
+  let frames = 0;
+  let capturing = true;
+  const renderer = scaffolding.renderer;
+  const originalDraw = renderer.draw.bind(renderer);
+  renderer.draw = () => {
+    originalDraw();
+    if (!capturing) return;
+    captureCtx.drawImage(canvas, 0, 0);
+    if (videoTrack.requestFrame) videoTrack.requestFrame();
+    frames++;
+  };
+
+  const audioDestination = audioContext.createMediaStreamDestination();
+  scaffolding.audioEngine.inputNode.connect(audioDestination);
+  // Silent recording is handled by the monitor gain (0 when unchecked);
+  // the recording tap is unaffected either way.
+  applyMonitor();
+  const stream = new MediaStream([
+    ...videoStream.getVideoTracks(),
+    ...audioDestination.stream.getAudioTracks(),
+  ]);
+
+  const mimeCandidates = [
+    'video/mp4;codecs=avc1.640028,mp4a.40.2',
+    'video/mp4',
+    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=vp9,opus',
+    'video/webm',
+  ];
+  const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m));
+  const scale = Number($('scale').value);
+  const recorder = new MediaRecorder(stream, {
+    ...(mimeType ? { mimeType } : {}),
+    videoBitsPerSecond: [4_000_000, 8_000_000, 12_000_000][scale - 1] || 8_000_000,
+    audioBitsPerSecond: 192_000,
+  });
+  state.activeRecorder = recorder;
+  const chunks = [];
+  recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+
+  const startedAt = performance.now();
+  const elapsedTimer = setInterval(() => {
+    const sec = (performance.now() - startedAt) / 1000;
+    $('elapsed').textContent = sec.toFixed(1) + '秒 / ' + frames + 'フレーム';
+  }, 250);
+
+  let stopTimer = null;
+  const onRunStop = () => {
+    const elapsed = (performance.now() - startedAt) / 1000;
+    if (elapsed < 2 || stopTimer) return;
+    stopTimer = setTimeout(() => { if (recorder.state !== 'inactive') recorder.stop(); }, 500);
+  };
+  scaffolding.addEventListener('PROJECT_RUN_STOP', onRunStop);
+  const limitTimer = setTimeout(() => {
+    if (recorder.state !== 'inactive') recorder.stop();
+  }, 600 * 1000);
+
+  recorder.onstop = () => {
+    if (state.stepWorker) {
+      state.stepWorker.terminate();
+      state.stepWorker = null;
+      scaffolding.vm.runtime.frameLoop.start();
+    }
+    capturing = false;
+    renderer.draw = originalDraw;
+    clearInterval(elapsedTimer);
+    clearTimeout(limitTimer);
+    if (stopTimer) clearTimeout(stopTimer);
+    scaffolding.removeEventListener('PROJECT_RUN_STOP', onRunStop);
+    scaffolding.audioEngine.inputNode.disconnect(audioDestination);
+    scaffolding.stopAll();
+    state.recording = false;
+    $('record').disabled = false;
+    $('stop').disabled = true;
+    for (const id of ['scale', 'turbo', 'url', 'load-url']) {
+      $(id).disabled = false;
+    }
+    const actualMime = recorder.mimeType || mimeType || 'video/webm';
+    const blob = new Blob(chunks, { type: actualMime });
+    state.lastBlob = blob;
+    state.activeRecorder = null;
+    const ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
+    const link = $('download');
+    if (state.lastBlobUrl) URL.revokeObjectURL(state.lastBlobUrl);
+    state.lastBlobUrl = URL.createObjectURL(blob);
+    link.href = state.lastBlobUrl;
+    link.download = (state.loadedName || 'scratch') + '.' + ext;
+    link.textContent = 'ダウンロード（' + ext + '、' + (blob.size / 1048576).toFixed(1) + ' MiB）';
+    link.hidden = false;
+    setStatus('録画が終わりました。');
+  };
+
+  state.recording = true;
+  $('record').disabled = true;
+  $('stop').disabled = false;
+  for (const id of ['scale', 'turbo', 'url', 'load-url']) {
+    $(id).disabled = true;
+  }
+  $('download').hidden = true;
+  setWarn('');
+  setStatus('録画中…');
+  recorder.start(1000);
+  // Drive VM steps from a Worker timer instead of the main-thread interval,
+  // which is throttled to 1Hz in hidden tabs. Worker timers are not
+  // throttled in current Chrome (verified 2026-12-27: 30Hz maintained for
+  // 100s hidden), so tab switching during recording keeps working.
+  // scaffolding.greenFlag() would restart the standard loop, so start the
+  // VM, stop its frame loop, then fire the green flag ourselves.
+  const runtime = scaffolding.vm.runtime;
+  scaffolding.vm.start();
+  runtime.frameLoop.stop();
+  const fps = runtime.frameLoop.framerate || 30;
+  const workerCode = 'setInterval(() => postMessage(0), ' + (1000 / fps) + ');';
+  const workerUrl = URL.createObjectURL(
+    new Blob([workerCode], { type: 'text/javascript' })
+  );
+  state.stepWorker = new Worker(workerUrl);
+  URL.revokeObjectURL(workerUrl);
+  state.stepWorker.onmessage = () => runtime._step();
+  scaffolding.vm.greenFlag();
+}
+</script>
+</body>
+</html>
