@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- scratch-video web prototype 20261227-14 -->
+<!-- scratch-video web prototype 20261227-15 -->
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -409,7 +409,9 @@ async function startRecording(scaffolding) {
   let lastFrameProgressAt = performance.now();
   const elapsedTimer = setInterval(() => {
     const sec = (performance.now() - startedAt) / 1000;
-    $('elapsed').textContent = sec.toFixed(1) + '秒 / ' + frames + 'フレーム';
+    $('elapsed').textContent = sec.toFixed(1) + '秒 / ' + frames + 'フレーム' +
+      '（tick ' + (state.diagTicks || 0) +
+      (state.diagError ? '、エラー: ' + state.diagError : '') + '）';
     if (frames !== lastFrameCount) {
       lastFrameCount = frames;
       lastFrameProgressAt = performance.now();
@@ -510,8 +512,15 @@ async function startRecording(scaffolding) {
   state.stepWorker = new Worker(workerUrl);
   URL.revokeObjectURL(workerUrl);
   let zeroThreadTicks = 0;
+  state.diagTicks = 0;
+  state.diagError = '';
   state.stepWorker.onmessage = () => {
-    runtime._step();
+    state.diagTicks++;
+    try {
+      runtime._step();
+    } catch (e) {
+      state.diagError = String(e && e.message || e);
+    }
     // PROJECT_RUN_STOP can be missed if sound-end promises stall in a
     // hidden tab; poll thread count as a fallback end detection.
     const elapsed = (performance.now() - startedAt) / 1000;
