@@ -15,5 +15,6 @@ mp4/webm動画としてダウンロードする静的Webツールです。
 他人の作品を動画化する場合はクレジットへの配慮をお願いします。
 
 実行には [TurboWarp scaffolding](https://github.com/TurboWarp/scaffolding)
-（MPL-2.0、無改変）を使っています。ライセンス全文は
-SCAFFOLDING-LICENSE.txt を参照してください。
+（MPL-2.0、無改変）と mp4-muxer（MIT）を使っています。
+ライセンス全文は SCAFFOLDING-LICENSE.txt と MP4-MUXER-LICENSE.txt を
+参照してください。

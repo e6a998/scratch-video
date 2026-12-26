@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- scratch-video web prototype 20261227-10 -->
+<!-- scratch-video web prototype 20261227-12 -->
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -97,7 +97,7 @@
   <p><a id="download" hidden download>ダウンロード</a></p>
 
   <p class="muted">録画中はタブを切り替えても構いません（Chromeで確認済み。5分を超える録画や最小化は未検証）。変数・リストのモニターと「聞いて待つ」の入力欄は映りません。読み上げ拡張の音声は録れません。ターボモード前提の作品はチェックを入れてください。</p>
-  <p class="muted">非公式ツールです。ScratchはMITメディアラボの商標です。他人の作品を動画化する場合はクレジットへの配慮をお願いします。実行には<a href="https://github.com/TurboWarp/scaffolding">TurboWarp scaffolding</a>（MPL-2.0、無改変）を使っています。</p>
+  <p class="muted">非公式ツールです。ScratchはMITメディアラボの商標です。他人の作品を動画化する場合はクレジットへの配慮をお願いします。実行には<a href="https://github.com/TurboWarp/scaffolding">TurboWarp scaffolding</a>（MPL-2.0、無改変）とmp4-muxer（MIT）を使っています。</p>
   <nav><a href="../">トップ</a></nav>
 </main>
 
@@ -224,7 +224,10 @@ $('url').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadFromUrl
 
 function applyMonitor() {
   if (!state.monitorGain) return;
-  const value = $('monitor').checked ? Number($('volume').value) / 100 : 0;
+  // Keep a practically inaudible floor instead of exact 0: a fully silent
+  // graph is treated as inaudible by Chrome, which can suspend audio
+  // rendering and intensive-throttle timers in hidden tabs.
+  const value = $('monitor').checked ? Number($('volume').value) / 100 : 0.0002;
   const t = state.monitorGain.context.currentTime;
   state.monitorGain.gain.setTargetAtTime(value, t, 0.03);
 }
@@ -279,9 +282,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 $('stop').addEventListener('click', () => {
-  if (state.activeRecorder && state.activeRecorder.state !== 'inactive') {
-    state.activeRecorder.stop();
-  }
+  if (state.stopRecording) state.stopRecording();
 });
 
 $('record').addEventListener('click', async () => {
@@ -297,7 +298,7 @@ $('record').addEventListener('click', async () => {
     if (state.stepWorker) { state.stepWorker.terminate(); state.stepWorker = null; }
     if (state.scaffolding) state.scaffolding.vm.runtime.frameLoop.start();
     state.recording = false;
-    state.activeRecorder = null;
+    state.stopRecording = null;
     $('record').disabled = false;
     $('stop').disabled = true;
     for (const id of ['scale', 'turbo', 'url', 'load-url']) {
@@ -321,90 +322,119 @@ async function startRecording(scaffolding) {
   captureCanvas.width = canvas.width;
   captureCanvas.height = canvas.height;
   const captureCtx = captureCanvas.getContext('2d');
-  const videoStream = captureCanvas.captureStream(0);
-  const videoTrack = videoStream.getVideoTracks()[0];
-  let frames = 0;
-  let capturing = true;
-  const renderer = scaffolding.renderer;
-  const originalDraw = renderer.draw.bind(renderer);
-  renderer.draw = () => {
-    originalDraw();
-    if (!capturing) return;
-    captureCtx.drawImage(canvas, 0, 0);
-    if (videoTrack.requestFrame) videoTrack.requestFrame();
-    frames++;
-  };
+  const scale = Number($('scale').value);
+  const videoBitrate = [4_000_000, 8_000_000, 12_000_000][scale - 1] || 8_000_000;
 
   const audioDestination = audioContext.createMediaStreamDestination();
   scaffolding.audioEngine.inputNode.connect(audioDestination);
   // Silent recording is handled by the monitor gain (0 when unchecked);
   // the recording tap is unaffected either way.
   applyMonitor();
-  const stream = new MediaStream([
-    ...videoStream.getVideoTracks(),
-    ...audioDestination.stream.getAudioTracks(),
-  ]);
 
-  const mimeCandidates = [
-    'video/mp4;codecs=avc1.640028,mp4a.40.2',
-    'video/mp4',
-    'video/webm;codecs=vp8,opus',
-    'video/webm;codecs=vp9,opus',
-    'video/webm',
-  ];
-  const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m));
-  const scale = Number($('scale').value);
-  const recorder = new MediaRecorder(stream, {
-    ...(mimeType ? { mimeType } : {}),
-    videoBitsPerSecond: [4_000_000, 8_000_000, 12_000_000][scale - 1] || 8_000_000,
-    audioBitsPerSecond: 192_000,
-  });
-  state.activeRecorder = recorder;
-  const chunks = [];
-  recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  let frames = 0;
+  let capturing = false;
+  let startedAt = performance.now();
+  let onFrame = null;
+  const renderer = scaffolding.renderer;
+  const originalDraw = renderer.draw.bind(renderer);
+  renderer.draw = () => {
+    originalDraw();
+    if (!capturing) return;
+    captureCtx.drawImage(canvas, 0, 0);
+    frames++;
+    if (onFrame) onFrame();
+  };
 
-  const startedAt = performance.now();
+  // Prefer WebCodecs H.264 + AAC in a regular (non-fragmented) MP4, which
+  // Windows Media Player and most other players can read. MediaRecorder's
+  // MP4 is fragmented VP9/Opus in Chrome, which many players reject.
+  let encoder = null;
+  try {
+    encoder = await setupWebCodecsEncoder({
+      width: captureCanvas.width,
+      height: captureCanvas.height,
+      videoBitrate,
+      audioTrack: audioDestination.stream.getAudioTracks()[0],
+      sampleRate: audioContext.sampleRate,
+      getStartedAt: () => startedAt,
+    });
+  } catch (e) {
+    encoder = null;
+  }
+
+  let recorder = null;
+  let chunks = [];
+  if (encoder) {
+    onFrame = () => encoder.encodeFrame(captureCanvas, frames);
+  } else {
+    const videoStream = captureCanvas.captureStream(0);
+    const videoTrack = videoStream.getVideoTracks()[0];
+    onFrame = () => { if (videoTrack.requestFrame) videoTrack.requestFrame(); };
+    const stream = new MediaStream([
+      ...videoStream.getVideoTracks(),
+      ...audioDestination.stream.getAudioTracks(),
+    ]);
+    const mimeCandidates = [
+      'video/mp4;codecs=avc1.640028,mp4a.40.2',
+      'video/mp4',
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp9,opus',
+      'video/webm',
+    ];
+    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m));
+    recorder = new MediaRecorder(stream, {
+      ...(mimeType ? { mimeType } : {}),
+      videoBitsPerSecond: videoBitrate,
+      audioBitsPerSecond: 192_000,
+    });
+    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  }
+
   const elapsedTimer = setInterval(() => {
     const sec = (performance.now() - startedAt) / 1000;
     $('elapsed').textContent = sec.toFixed(1) + '秒 / ' + frames + 'フレーム';
   }, 250);
 
-  let stopTimer = null;
-  const onRunStop = () => {
-    const elapsed = (performance.now() - startedAt) / 1000;
-    if (elapsed < 2 || stopTimer) return;
-    stopTimer = setTimeout(() => { if (recorder.state !== 'inactive') recorder.stop(); }, 500);
-  };
-  scaffolding.addEventListener('PROJECT_RUN_STOP', onRunStop);
-  const limitTimer = setTimeout(() => {
-    if (recorder.state !== 'inactive') recorder.stop();
-  }, 600 * 1000);
-
-  recorder.onstop = () => {
+  let finishing = false;
+  const finish = async () => {
+    if (finishing) return;
+    finishing = true;
+    capturing = false;
     if (state.stepWorker) {
       state.stepWorker.terminate();
       state.stepWorker = null;
       scaffolding.vm.runtime.frameLoop.start();
     }
-    capturing = false;
     renderer.draw = originalDraw;
     clearInterval(elapsedTimer);
     clearTimeout(limitTimer);
     if (stopTimer) clearTimeout(stopTimer);
     scaffolding.removeEventListener('PROJECT_RUN_STOP', onRunStop);
-    scaffolding.audioEngine.inputNode.disconnect(audioDestination);
     scaffolding.stopAll();
+    let blob;
+    let ext;
+    if (encoder) {
+      blob = await encoder.finish();
+      ext = 'mp4';
+    } else {
+      await new Promise((resolve) => {
+        recorder.onstop = resolve;
+        if (recorder.state !== 'inactive') recorder.stop();
+        else resolve();
+      });
+      const actualMime = recorder.mimeType || 'video/webm';
+      blob = new Blob(chunks, { type: actualMime });
+      ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
+    }
+    scaffolding.audioEngine.inputNode.disconnect(audioDestination);
     state.recording = false;
+    state.stopRecording = null;
     $('record').disabled = false;
     $('stop').disabled = true;
     for (const id of ['scale', 'turbo', 'url', 'load-url']) {
       $(id).disabled = false;
     }
-    const actualMime = recorder.mimeType || mimeType || 'video/webm';
-    const blob = new Blob(chunks, { type: actualMime });
     state.lastBlob = blob;
-    state.activeRecorder = null;
-    const ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
     const link = $('download');
     if (state.lastBlobUrl) URL.revokeObjectURL(state.lastBlobUrl);
     state.lastBlobUrl = URL.createObjectURL(blob);
@@ -414,6 +444,16 @@ async function startRecording(scaffolding) {
     link.hidden = false;
     setStatus('録画が終わりました。');
   };
+  state.stopRecording = finish;
+
+  let stopTimer = null;
+  const onRunStop = () => {
+    const elapsed = (performance.now() - startedAt) / 1000;
+    if (elapsed < 2 || stopTimer) return;
+    stopTimer = setTimeout(finish, 500);
+  };
+  scaffolding.addEventListener('PROJECT_RUN_STOP', onRunStop);
+  const limitTimer = setTimeout(finish, 600 * 1000);
 
   state.recording = true;
   $('record').disabled = true;
@@ -424,7 +464,10 @@ async function startRecording(scaffolding) {
   $('download').hidden = true;
   setWarn('');
   setStatus('録画中…');
-  recorder.start(1000);
+  startedAt = performance.now();
+  capturing = true;
+  if (recorder) recorder.start(1000);
+  if (encoder) encoder.startAudio();
   // Drive VM steps from a Worker timer instead of the main-thread interval,
   // which is throttled to 1Hz in hidden tabs. Worker timers are not
   // throttled in current Chrome (verified 2026-12-27: 30Hz maintained for
@@ -441,8 +484,150 @@ async function startRecording(scaffolding) {
   );
   state.stepWorker = new Worker(workerUrl);
   URL.revokeObjectURL(workerUrl);
-  state.stepWorker.onmessage = () => runtime._step();
+  let zeroThreadTicks = 0;
+  state.stepWorker.onmessage = () => {
+    runtime._step();
+    // PROJECT_RUN_STOP can be missed if sound-end promises stall in a
+    // hidden tab; poll thread count as a fallback end detection.
+    const elapsed = (performance.now() - startedAt) / 1000;
+    if (elapsed > 2 && runtime.threads.length === 0) {
+      zeroThreadTicks++;
+      if (zeroThreadTicks >= 30) finish();
+    } else {
+      zeroThreadTicks = 0;
+    }
+  };
   scaffolding.vm.greenFlag();
+}
+
+// WebCodecs H.264 + AAC encoder writing a regular MP4 via mp4-muxer.
+// Returns null when unsupported, so the caller can fall back to
+// MediaRecorder.
+async function setupWebCodecsEncoder({ width, height, videoBitrate, audioTrack, sampleRate, getStartedAt }) {
+  if (!window.VideoEncoder || !window.AudioEncoder || !window.MediaStreamTrackProcessor) {
+    return null;
+  }
+  const videoConfigs = [
+    'avc1.640028', 'avc1.64001f', 'avc1.42001f', 'avc1.42E01E',
+  ].map((codec) => ({
+    codec, width, height, bitrate: videoBitrate, framerate: 30,
+    avc: { format: 'avc' },
+  }));
+  let videoConfig = null;
+  for (const config of videoConfigs) {
+    const support = await VideoEncoder.isConfigSupported(config);
+    if (support.supported) { videoConfig = support.config; break; }
+  }
+  if (!videoConfig) return null;
+  let audioConfig = {
+    codec: 'mp4a.40.2', sampleRate, numberOfChannels: 2, bitrate: 192_000,
+  };
+  let audioSupport = await AudioEncoder.isConfigSupported(audioConfig);
+  let muxerAudioCodec = 'aac';
+  if (!audioSupport.supported) {
+    // Some Chromium builds lack an AAC encoder. H.264 + Opus in a regular
+    // MP4 is still far more compatible than fragmented VP9/Opus.
+    audioConfig = { codec: 'opus', sampleRate, numberOfChannels: 2, bitrate: 192_000 };
+    audioSupport = await AudioEncoder.isConfigSupported(audioConfig);
+    muxerAudioCodec = 'opus';
+    if (!audioSupport.supported) return null;
+  }
+
+  const { Muxer, ArrayBufferTarget } = await import('./mp4-muxer.mjs');
+  const muxer = new Muxer({
+    target: new ArrayBufferTarget(),
+    video: { codec: 'avc', width, height },
+    audio: { codec: muxerAudioCodec, sampleRate, numberOfChannels: 2 },
+    fastStart: 'in-memory',
+    firstTimestampBehavior: 'offset',
+  });
+
+  let encodeError = null;
+  const videoEncoder = new VideoEncoder({
+    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    error: (e) => { encodeError = e; },
+  });
+  videoEncoder.configure(videoConfig);
+  const audioEncoder = new AudioEncoder({
+    output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+    error: (e) => { encodeError = e; },
+  });
+  audioEncoder.configure(audioSupport.config);
+
+  let audioReader = null;
+  let audioBaseTimestamp = null;
+  let stopped = false;
+
+  return {
+    encodeFrame(captureCanvas, frameCount) {
+      if (encodeError || videoEncoder.encodeQueueSize > 10) return;
+      const timestamp = Math.round((performance.now() - getStartedAt()) * 1000);
+      const frame = new VideoFrame(captureCanvas, { timestamp, duration: 33333 });
+      videoEncoder.encode(frame, { keyFrame: frameCount % 60 === 1 });
+      frame.close();
+    },
+    startAudio() {
+      const processor = new MediaStreamTrackProcessor({ track: audioTrack });
+      audioReader = processor.readable.getReader();
+      (async () => {
+        while (!stopped) {
+          const { value, done } = await audioReader.read();
+          if (done || !value) break;
+          if (audioBaseTimestamp === null) {
+            audioBaseTimestamp = value.timestamp -
+              Math.round((performance.now() - getStartedAt()) * 1000);
+          }
+          // Rebase onto the recording start so audio and video share t=0.
+          const rebased = new AudioData({
+            format: value.format,
+            sampleRate: value.sampleRate,
+            numberOfFrames: value.numberOfFrames,
+            numberOfChannels: value.numberOfChannels,
+            timestamp: value.timestamp - audioBaseTimestamp,
+            data: copyAudioData(value),
+          });
+          value.close();
+          if (!encodeError) audioEncoder.encode(rebased);
+          rebased.close();
+        }
+      })().catch(() => {});
+    },
+    async finish() {
+      stopped = true;
+      if (audioReader) {
+        try { await audioReader.cancel(); } catch (e) { /* already closed */ }
+      }
+      await videoEncoder.flush();
+      await audioEncoder.flush();
+      videoEncoder.close();
+      audioEncoder.close();
+      muxer.finalize();
+      if (encodeError) throw encodeError;
+      return new Blob([muxer.target.buffer], { type: 'video/mp4' });
+    },
+  };
+}
+
+function copyAudioData(audioData) {
+  const size = audioData.allocationSize({ planeIndex: 0 });
+  if (audioData.format && audioData.format.endsWith('-planar')) {
+    const planes = [];
+    let total = 0;
+    for (let i = 0; i < audioData.numberOfChannels; i++) {
+      const planeSize = audioData.allocationSize({ planeIndex: i });
+      const plane = new Uint8Array(planeSize);
+      audioData.copyTo(plane, { planeIndex: i });
+      planes.push(plane);
+      total += planeSize;
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const plane of planes) { out.set(plane, offset); offset += plane.length; }
+    return out;
+  }
+  const out = new Uint8Array(size);
+  audioData.copyTo(out, { planeIndex: 0 });
+  return out;
 }
 </script>
 </body>
