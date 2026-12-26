@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- scratch-video web prototype 20261227-9 -->
+<!-- scratch-video web prototype 20261227-10 -->
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -49,6 +49,9 @@
   #status { font-size: 14px; min-height: 1.5em; margin-bottom: 4px; }
   #warn { color: #fbbf24; font-size: 14px; min-height: 1.5em; }
   a#download { color: #2dd4bf; font-size: 16px; }
+  nav { margin-top: 36px; padding-top: 16px; border-top: 2px solid #2dd4bf; font-size: 14px; }
+  nav a { color: #5eead4; text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -95,6 +98,7 @@
 
   <p class="muted">録画中はタブを切り替えても構いません（Chromeで確認済み。5分を超える録画や最小化は未検証）。変数・リストのモニターと「聞いて待つ」の入力欄は映りません。読み上げ拡張の音声は録れません。ターボモード前提の作品はチェックを入れてください。</p>
   <p class="muted">非公式ツールです。ScratchはMITメディアラボの商標です。他人の作品を動画化する場合はクレジットへの配慮をお願いします。実行には<a href="https://github.com/TurboWarp/scaffolding">TurboWarp scaffolding</a>（MPL-2.0、無改変）を使っています。</p>
+  <nav><a href="../">トップ</a></nav>
 </main>
 
 <script>
