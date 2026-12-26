@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- scratch-video web prototype 20261227-15 -->
+<!-- scratch-video web prototype 20261227-16 -->
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -516,8 +516,13 @@ async function startRecording(scaffolding) {
   state.diagError = '';
   state.stepWorker.onmessage = () => {
     state.diagTicks++;
+    const framesBefore = frames;
     try {
       runtime._step();
+      // _step only draws when a target requested redraw; in a hidden tab
+      // threads waiting on throttled timers may not request it for a
+      // while. Force one draw per tick so frames keep flowing.
+      if (frames === framesBefore) scaffolding.renderer.draw();
     } catch (e) {
       state.diagError = String(e && e.message || e);
     }
