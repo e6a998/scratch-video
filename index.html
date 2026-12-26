@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- scratch-video web prototype 20261227-13 -->
+<!-- scratch-video web prototype 20261227-14 -->
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -351,7 +351,6 @@ async function startRecording(scaffolding) {
   renderer.draw = () => {
     originalDraw();
     if (!capturing) return;
-    captureCtx.drawImage(canvas, 0, 0);
     frames++;
     if (onFrame) onFrame();
   };
@@ -376,11 +375,16 @@ async function startRecording(scaffolding) {
   let recorder = null;
   let chunks = [];
   if (encoder) {
-    onFrame = () => encoder.encodeFrame(captureCanvas, frames);
+    // Feed the WebGL canvas straight to VideoFrame: copying through a 2D
+    // canvas forces a GPU readback that stalls in hidden tabs.
+    onFrame = () => encoder.encodeFrame(canvas, frames);
   } else {
     const videoStream = captureCanvas.captureStream(0);
     const videoTrack = videoStream.getVideoTracks()[0];
-    onFrame = () => { if (videoTrack.requestFrame) videoTrack.requestFrame(); };
+    onFrame = () => {
+      captureCtx.drawImage(canvas, 0, 0);
+      if (videoTrack.requestFrame) videoTrack.requestFrame();
+    };
     const stream = new MediaStream([
       ...videoStream.getVideoTracks(),
       ...audioDestination.stream.getAudioTracks(),
